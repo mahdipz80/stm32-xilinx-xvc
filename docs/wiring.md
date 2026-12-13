@@ -67,9 +67,16 @@ The STM32F407VGT6 operates at **3.3V** (`VDD = 3.0V–3.3V` on the Discovery boa
    ```tcl
    open_hw_manager
    connect_hw_server -allow_non_jtag
-   open_hw_target -xvc_url 127.0.0.1:2542
-   refresh_hw_device [lindex [get_hw_devices] 0]
+   if {[catch {open_hw_target -xvc_url 127.0.0.1:2542}]} {
+       catch {close_hw_target}
+       after 1000
+       disconnect_hw_server
+       connect_hw_server -allow_non_jtag
+       open_hw_target [lindex [get_hw_targets *2542*] 0]
+   }
+   refresh_hw_device [lindex [get_hw_devices *xc7*] 0]
    ```
+   > **Note (Zynq / Multi-TAP chains):** On the very first `open_hw_target -xvc_url`, Vivado's `hw_server` can take ~0.4 s to finish CoreSight DAP discovery and report no devices until re-registered. The `disconnect_hw_server` / `connect_hw_server` block above handles this automatically.
 3. To program a bitstream via Tcl:
    ```tcl
    set dev [lindex [get_hw_devices] 0]

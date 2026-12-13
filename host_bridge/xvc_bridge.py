@@ -43,19 +43,32 @@ def _read_exact_stream(stream, length: int) -> bytes:
 class STM32XvcClient:
     """Binary protocol client communicating with the STM32F407 over USB CDC."""
 
-    def __init__(self, serial_port) -> None:
+    def __init__(self, serial_port, reconnect_fn=None) -> None:
         self._ser = serial_port
+        self._reconnect_fn = reconnect_fn
         self._lock = threading.Lock()
         self.max_vector_bytes = DEFAULT_MAX_VECTOR_BYTES
         self.proto_major = 1
         self.proto_minor = 0
 
+    def _transact(self, payload: bytes, resp_len: int) -> bytes:
+        """Write request and read exact response, reconnecting once on stale USB handle."""
+        for attempt in range(2):
+            try:
+                self._ser.write(payload)
+                self._ser.flush()
+                return _read_exact_stream(self._ser, resp_len) if resp_len > 0 else b""
+            except (OSError, TimeoutError) as exc:
+                if attempt == 0 and self._reconnect_fn is not None:
+                    self._ser = self._reconnect_fn(self._ser, exc)
+                    continue
+                raise
+        raise RuntimeError("Unreachable")
+
     def get_info(self) -> tuple[int, int, int]:
         """Query STM32 GET_INFO -> (max_vector_bytes, major, minor)."""
         with self._lock:
-            self._ser.write(bytes([CMD_GET_INFO]))
-            self._ser.flush()
-            resp = _read_exact_stream(self._ser, 4)
+            resp = self._transact(bytes([CMD_GET_INFO]), 4)
         max_bytes, major, minor = struct.unpack("<HBB", resp)
         if max_bytes == 0:
             raise ValueError("STM32 reported invalid max_vector_bytes=0")
@@ -68,9 +81,7 @@ class STM32XvcClient:
         """Send SET_TCK (period_ns) -> returns actual_period_ns."""
         with self._lock:
             pkt = struct.pack("<BI", CMD_SET_TCK, period_ns & 0xFFFFFFFF)
-            self._ser.write(pkt)
-            self._ser.flush()
-            resp = _read_exact_stream(self._ser, 4)
+            resp = self._transact(pkt, 4)
         (actual_ns,) = struct.unpack("<I", resp)
         return actual_ns
 
@@ -103,10 +114,7 @@ class STM32XvcClient:
                 tdi_chunk = tdi[byte_start : byte_start + chunk_bytes]
 
                 header = struct.pack("<BI", CMD_SHIFT, chunk_bits)
-                self._ser.write(header + tms_chunk + tdi_chunk)
-                self._ser.flush()
-
-                tdo_chunk = _read_exact_stream(self._ser, chunk_bytes)
+                tdo_chunk = self._transact(header + tms_chunk + tdi_chunk, chunk_bytes)
                 tdo_out.extend(tdo_chunk)
                 bit_offset += chunk_bits
 
@@ -203,10 +211,11 @@ class XvcBridgeServer:
         tcp_port: int,
         serial_port,
         logger: Optional[logging.Logger] = None,
+        reconnect_fn=None,
     ) -> None:
         self.host = host
         self.tcp_port = tcp_port
-        self.client = STM32XvcClient(serial_port)
+        self.client = STM32XvcClient(serial_port, reconnect_fn=reconnect_fn)
         self.logger = logger or logging.getLogger("xvc_bridge")
         self._server_sock: Optional[socket.socket] = None
         self._stop_event = threading.Event()
@@ -241,7 +250,7 @@ class XvcBridgeServer:
             try:
                 with conn:
                     handle_xvc_client(conn, self.client, self.logger)
-            except (ConnectionError, ValueError, TimeoutError) as exc:
+            except (ConnectionError, ValueError, TimeoutError, OSError) as exc:
                 self.logger.warning("Client session ended (%s:%d): %s", addr[0], addr[1], exc)
             else:
                 self.logger.info("Client disconnected (%s:%d)", addr[0], addr[1])
@@ -303,8 +312,26 @@ def main(argv=None) -> int:
         logger.error("pyserial is not installed. Run: pip install -r requirements.txt")
         return 1
 
-    with serial.Serial(args.serial_port, baudrate=args.baudrate, timeout=2.0) as ser:
-        server = XvcBridgeServer(args.host, args.tcp_port, ser, logger=logger)
+    ser_holder = [serial.Serial(args.serial_port, baudrate=args.baudrate, timeout=2.0)]
+
+    def reconnect_serial(old_ser, exc):
+        logger.warning("Serial link error (%s); reopening %s...", exc, args.serial_port)
+        try:
+            old_ser.close()
+        except Exception:
+            pass
+        new_ser = serial.Serial(args.serial_port, baudrate=args.baudrate, timeout=2.0)
+        ser_holder[0] = new_ser
+        return new_ser
+
+    server = XvcBridgeServer(
+        args.host,
+        args.tcp_port,
+        ser_holder[0],
+        logger=logger,
+        reconnect_fn=reconnect_serial,
+    )
+    try:
         max_bytes, major, minor = server.client.get_info()
         logger.info(
             "Connected to STM32 XVC v%d.%d (max_vector_bytes=%d)",
@@ -319,6 +346,11 @@ def main(argv=None) -> int:
             logger.info("Shutting down XVC bridge")
         finally:
             server.stop()
+    finally:
+        try:
+            ser_holder[0].close()
+        except Exception:
+            pass
     return 0
 
 

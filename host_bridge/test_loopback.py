@@ -46,7 +46,10 @@ class TcpXvcClient:
 
     def get_info(self) -> str:
         self._sock.sendall(b"getinfo:")
-        return self._reader.read_until(b"\n", max_len=64).decode("ascii").strip()
+        line = self._reader.read_until(b"\n", max_len=64)
+        if line is None:
+            raise ConnectionError("XVC server closed connection before replying to getinfo:")
+        return line.decode("ascii").strip()
 
     def set_tck(self, period_ns: int) -> int:
         self._sock.sendall(b"settck:" + struct.pack("<I", period_ns))
